@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from opentelemetry import trace as trace_api
 
 from ...hooks import AfterToolCallEvent, BeforeToolCallEvent
-from ...interrupt import InterruptException
+from ...interrupt import Interrupt, InterruptException
 from ...middleware.stages import ExecuteToolContext, ExecuteToolStage, MiddlewareInterruptResult
 from ...telemetry.metrics import Trace
 from ...telemetry.tracer import Tracer, get_tracer, serialize
@@ -477,8 +477,9 @@ class ToolExecutor(abc.ABC):
         """Execute a tool, recording its span and metrics under the current cycle.
 
         The ExecuteToolStage terminal records the telemetry for the tool actually running;
-        _stream records the span itself for a hook-cancelled call, since the chain never runs
-        for it. A middleware short-circuit or a background dispatch records none.
+        _stream records the span itself for a hook-cancelled call that resolved an interrupt,
+        since the chain never runs for it. A middleware short-circuit or a background dispatch
+        records none.
 
         Args:
             agent: The agent for which the tool is being executed.
@@ -697,24 +698,37 @@ def _record_cancelled_tool_telemetry(
 
     The terminal never runs for a cancelled call, so _stream records the span itself: the
     interrupt resolutions that led to the cancellation belong on the call's span, as they do
-    for an executed call. No metrics are recorded, since the tool did not run.
+    for an executed call. The span exists to carry those resolutions, so a cancellation with
+    no resolved interrupt tied to the call records nothing. No metrics are recorded, since
+    the tool did not run.
     """
+    agent = cast("Agent", ctx.agent)
+    if not _resolved_interrupts(agent, ctx.tool_use):
+        return
     span, _tool_trace = _start_tool_telemetry(ctx, tracer, cycle_span, cycle_trace)
-    _trace_interrupt_resolutions(cast("Agent", ctx.agent), ctx.tool_use, tracer, span)
+    _trace_interrupt_resolutions(agent, ctx.tool_use, tracer, span)
     tracer.end_tool_call_span(span, result)
 
 
-def _trace_interrupt_resolutions(agent: "Agent", tool_use: ToolUse, tracer: Tracer, span: Any) -> None:
-    """Record each interrupt this tool call resolved as an event on its span.
+def _resolved_interrupts(agent: "Agent", tool_use: ToolUse) -> list[Interrupt]:
+    """Return the resolved interrupts tied to this tool call.
 
     Interrupt ids encode the tool call they belong to (see ToolContext._interrupt_id and
     BeforeToolCallEvent._interrupt_id), so a prefix match ties a resolution to this call.
     """
     tool_use_id = tool_use["toolUseId"]
     prefixes = (f"v1:tool_call:{tool_use_id}:", f"v1:before_tool_call:{tool_use_id}:")
-    for interrupt in agent._interrupt_state.interrupts.values():
-        if interrupt.response is not None and interrupt.id.startswith(prefixes):
-            tracer.trace_interrupt_resolution(span, tool_use, interrupt)
+    return [
+        interrupt
+        for interrupt in agent._interrupt_state.interrupts.values()
+        if interrupt.response is not None and interrupt.id.startswith(prefixes)
+    ]
+
+
+def _trace_interrupt_resolutions(agent: "Agent", tool_use: ToolUse, tracer: Tracer, span: Any) -> None:
+    """Record each interrupt this tool call resolved as an event on its span."""
+    for interrupt in _resolved_interrupts(agent, tool_use):
+        tracer.trace_interrupt_resolution(span, tool_use, interrupt)
 
 
 def _accepts_var_kwargs(func: Callable[..., Any]) -> bool:

@@ -627,6 +627,37 @@ async def test_executor_stream_with_trace_records_interrupt_resolution_on_hook_c
 
 
 @pytest.mark.asyncio
+async def test_executor_stream_with_trace_records_no_interrupt_resolution_on_hook_cancel_without_interrupt(
+    executor, tracer, agent, tool_results, cycle_trace, cycle_span, invocation_state, alist
+):
+    tool_use = {"name": "weather_tool", "toolUseId": "test_tool_id", "input": {}}
+
+    def cancel_callback(event):
+        event.cancel_tool = "tool call cancelled by hook"
+
+    agent.hooks.add_callback(BeforeToolCallEvent, cancel_callback)
+
+    stream = executor._stream_with_trace(agent, tool_use, tool_results, cycle_trace, cycle_span, invocation_state)
+
+    tru_events = await alist(stream)
+    exp_events = [
+        ToolCancelEvent(tool_use, "tool call cancelled by hook"),
+        ToolResultEvent(
+            {
+                "toolUseId": "test_tool_id",
+                "status": "error",
+                "content": [{"text": "tool call cancelled by hook"}],
+            },
+        ),
+    ]
+    assert tru_events == exp_events
+
+    tracer.start_tool_call_span.assert_not_called()
+    tracer.trace_interrupt_resolution.assert_not_called()
+    tracer.end_tool_call_span.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_executor_stream_tool_interrupt(executor, agent, tool_results, invocation_state, alist):
     tool_use = {"name": "interrupt_tool", "toolUseId": "test_tool_id", "input": {}}
 
