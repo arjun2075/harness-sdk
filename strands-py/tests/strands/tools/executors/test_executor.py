@@ -578,6 +578,55 @@ async def test_executor_stream_with_trace_records_interrupt_resolution_on_denial
 
 
 @pytest.mark.asyncio
+async def test_executor_stream_with_trace_records_interrupt_resolution_on_hook_cancelled_denial(
+    executor, tracer, agent, tool_results, cycle_trace, cycle_span, invocation_state, alist
+):
+    tool_use = {"name": "weather_tool", "toolUseId": "test_tool_id", "input": {}}
+
+    interrupt = Interrupt(
+        id="v1:before_tool_call:test_tool_id:78714d6c-613c-5cf4-bf25-7037569941f9",
+        name="test_name",
+        reason="test reason",
+        response="denied",
+    )
+    agent._interrupt_state.interrupts[interrupt.id] = interrupt
+
+    def interrupt_callback(event):
+        response = event.interrupt("test_name", reason="test reason")
+        if response != "approve":
+            event.cancel_tool = "tool call not approved"
+
+    agent.hooks.add_callback(BeforeToolCallEvent, interrupt_callback)
+
+    stream = executor._stream_with_trace(agent, tool_use, tool_results, cycle_trace, cycle_span, invocation_state)
+
+    tru_events = await alist(stream)
+    exp_events = [
+        ToolCancelEvent(tool_use, "tool call not approved"),
+        ToolResultEvent(
+            {
+                "toolUseId": "test_tool_id",
+                "status": "error",
+                "content": [{"text": "tool call not approved"}],
+            },
+        ),
+    ]
+    assert tru_events == exp_events
+
+    tracer.trace_interrupt_resolution.assert_called_once_with(
+        tracer.start_tool_call_span.return_value, tool_use, interrupt
+    )
+    tracer.end_tool_call_span.assert_called_once_with(
+        tracer.start_tool_call_span.return_value,
+        {
+            "toolUseId": "test_tool_id",
+            "status": "error",
+            "content": [{"text": "tool call not approved"}],
+        },
+    )
+
+
+@pytest.mark.asyncio
 async def test_executor_stream_tool_interrupt(executor, agent, tool_results, invocation_state, alist):
     tool_use = {"name": "interrupt_tool", "toolUseId": "test_tool_id", "input": {}}
 

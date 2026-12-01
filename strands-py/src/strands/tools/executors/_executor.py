@@ -261,6 +261,18 @@ class ToolExecutor(abc.ABC):
                     "content": [{"text": cancel_message}],
                 }
 
+                if tracer is not None and ToolExecutor._is_agent(agent):
+                    cancel_context = ExecuteToolContext(
+                        agent=agent,
+                        tool=before_event.selected_tool,
+                        tool_use=dict(before_event.tool_use),  # type: ignore[arg-type]
+                        invocation_state=invocation_state,
+                        cancel_signal=cancel_signal,
+                        _interrupt_state=agent._interrupt_state,
+                        invocation_context=invocation_context,
+                    )
+                    _record_cancelled_tool_telemetry(cancel_context, tracer, cycle_span, cycle_trace, cancel_result)
+
                 after_event, _ = await agent.hooks.invoke_callbacks_async(
                     AfterToolCallEvent[LocalAgent](
                         agent=agent,
@@ -464,8 +476,9 @@ class ToolExecutor(abc.ABC):
     ) -> AsyncGenerator[TypedEvent, None]:
         """Execute a tool, recording its span and metrics under the current cycle.
 
-        The ExecuteToolStage terminal records the telemetry, so it covers only the tool actually
-        running: a hook cancel, a middleware short-circuit, or a background dispatch records none.
+        The ExecuteToolStage terminal records the telemetry for the tool actually running;
+        _stream records the span itself for a hook-cancelled call, since the chain never runs
+        for it. A middleware short-circuit or a background dispatch records none.
 
         Args:
             agent: The agent for which the tool is being executed.
@@ -660,7 +673,7 @@ def _end_tool_telemetry(
     """
     result = result_event.tool_result if result_event is not None else None
     if ToolExecutor._is_agent(ctx.agent):
-        _trace_interrupt_resolutions(ctx, tracer, span)
+        _trace_interrupt_resolutions(cast("Agent", ctx.agent), ctx.tool_use, tracer, span)
     tracer.end_tool_call_span(span, result, error=result_event.exception if result_event is not None else None)
     if ToolExecutor._is_agent(ctx.agent):
         if result is None:
@@ -677,17 +690,31 @@ def _end_tool_telemetry(
         cycle_trace.add_child(tool_trace)
 
 
-def _trace_interrupt_resolutions(ctx: ExecuteToolContext, tracer: Tracer, span: Any) -> None:
+def _record_cancelled_tool_telemetry(
+    ctx: ExecuteToolContext, tracer: Tracer, cycle_span: Any, cycle_trace: Trace | None, result: ToolResult
+) -> None:
+    """Record the tool span for a call cancelled before the middleware chain ran.
+
+    The terminal never runs for a cancelled call, so _stream records the span itself: the
+    interrupt resolutions that led to the cancellation belong on the call's span, as they do
+    for an executed call. No metrics are recorded, since the tool did not run.
+    """
+    span, _tool_trace = _start_tool_telemetry(ctx, tracer, cycle_span, cycle_trace)
+    _trace_interrupt_resolutions(cast("Agent", ctx.agent), ctx.tool_use, tracer, span)
+    tracer.end_tool_call_span(span, result)
+
+
+def _trace_interrupt_resolutions(agent: "Agent", tool_use: ToolUse, tracer: Tracer, span: Any) -> None:
     """Record each interrupt this tool call resolved as an event on its span.
 
     Interrupt ids encode the tool call they belong to (see ToolContext._interrupt_id and
     BeforeToolCallEvent._interrupt_id), so a prefix match ties a resolution to this call.
     """
-    tool_use_id = ctx.tool_use["toolUseId"]
+    tool_use_id = tool_use["toolUseId"]
     prefixes = (f"v1:tool_call:{tool_use_id}:", f"v1:before_tool_call:{tool_use_id}:")
-    for interrupt in cast("Agent", ctx.agent)._interrupt_state.interrupts.values():
+    for interrupt in agent._interrupt_state.interrupts.values():
         if interrupt.response is not None and interrupt.id.startswith(prefixes):
-            tracer.trace_interrupt_resolution(span, ctx.tool_use, interrupt)
+            tracer.trace_interrupt_resolution(span, tool_use, interrupt)
 
 
 def _accepts_var_kwargs(func: Callable[..., Any]) -> bool:
